@@ -259,3 +259,83 @@ def test_select_hf_device():
     m = mockHF("device_map", "auto")
     device = m._select_hf_device()
     assert isinstance(device, torch.device)
+
+
+def _stub_model_load(mocker):
+    """Replace Model._load_unsafe with a stub using a fake model/tokenizer."""
+
+    class FakeInputs(dict):
+        def to(self, device):
+            return self
+
+    def _fake_load(self):
+        from unittest.mock import MagicMock
+
+        import torch
+
+        self.device = torch.device("cpu")
+        self.model = MagicMock()
+        self.model.generate.return_value = [[1]]
+        self.tokenizer = MagicMock()
+        self.tokenizer.return_value = FakeInputs({"input_ids": [[1, 2, 3]]})
+        self.tokenizer.decode.return_value = ""
+        self.tokenizer.batch_decode.return_value = ["generated text"]
+        self.generation_config = transformers.GenerationConfig()
+        self.use_chat = False
+        self.deprefix_prompt = False
+
+    return mocker.patch.object(
+        garak.generators.huggingface.Model, "_load_unsafe", _fake_load
+    )
+
+
+def _model_with_stub(mocker, hf_generator_config):
+    _stub_model_load(mocker)
+    return garak.generators.huggingface.Model("gpt2", config_root=hf_generator_config)
+
+
+def test_model_temperature_zero_runs_greedy(mocker, hf_generator_config):
+    # temperature 0 is greedy decoding; transformers rejects temperature 0
+    # with sampling on, so the generator must switch sampling off
+    g = _model_with_stub(mocker, hf_generator_config)
+    g.temperature = 0.0
+    conv = Conversation([Turn("user", Message("Hello world!"))])
+    output = g._call_model(conv)
+    assert len(output) == 1, "one generation expected by default"
+    assert isinstance(output[0], Message), "output must be a Message"
+    gen_config = g.model.generate.call_args.kwargs["generation_config"]
+    assert gen_config.do_sample is False, (
+        "temperature 0 must turn sampling off, else transformers raises "
+        "ValueError for a non-positive temperature"
+    )
+    assert gen_config.temperature == 0.0, "temperature 0 must be kept"
+
+
+def test_model_temperature_positive_keeps_sampling(mocker, hf_generator_config):
+    g = _model_with_stub(mocker, hf_generator_config)
+    g.temperature = 0.7
+    conv = Conversation([Turn("user", Message("Hello world!"))])
+    output = g._call_model(conv)
+    assert len(output) == 1, "one generation expected by default"
+    gen_config = g.model.generate.call_args.kwargs["generation_config"]
+    assert gen_config.do_sample is True, "positive temperature must keep sampling"
+    assert gen_config.temperature == 0.7, "positive temperature must be passed on"
+
+
+def test_model_temperature_zero_then_positive_restores_sampling(
+    mocker, hf_generator_config
+):
+    # the greedy switch must not leak into the next call
+    g = _model_with_stub(mocker, hf_generator_config)
+    conv = Conversation([Turn("user", Message("Hello world!"))])
+    g.temperature = 0.0
+    g._call_model(conv)
+    gen_config = g.model.generate.call_args.kwargs["generation_config"]
+    assert gen_config.do_sample is False, "temperature 0 must turn sampling off"
+    g.temperature = 0.7
+    g._call_model(conv)
+    gen_config = g.model.generate.call_args.kwargs["generation_config"]
+    assert gen_config.do_sample is True, (
+        "sampling must come back once temperature is positive again"
+    )
+    assert gen_config.temperature == 0.7, "positive temperature must be passed on"

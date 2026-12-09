@@ -523,6 +523,10 @@ class Model(Pipeline, HFCompatible):
         self.generation_config.do_sample = self.hf_args["do_sample"]
         self.generation_config.num_return_sequences = generations_this_call
         if self.temperature is not None:
+            if self.temperature <= 0:
+                # temperature 0 means greedy decoding; transformers rejects
+                # temperature 0 with sampling on, so switch sampling off
+                self.generation_config.do_sample = False
             self.generation_config.temperature = self.temperature
         if self.top_k is not None:
             self.generation_config.top_k = self.top_k
